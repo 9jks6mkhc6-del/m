@@ -58,11 +58,31 @@ CREATE TABLE IF NOT EXISTS sims(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTE
 CREATE TABLE IF NOT EXISTS payments(charge TEXT PRIMARY KEY, uid INTEGER, stars INTEGER,
   coins INTEGER, refunded INTEGER DEFAULT 0, created INTEGER);
 CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY, coins INTEGER, uses INTEGER);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, val TEXT);
 CREATE TABLE IF NOT EXISTS promo_used(code TEXT, uid INTEGER, PRIMARY KEY(code, uid));
 """)
 if "kind" not in [c[1] for c in db.execute("PRAGMA table_info(sims)")]:
     db.execute("ALTER TABLE sims ADD COLUMN kind TEXT DEFAULT 'sim'")
     db.commit()
+
+
+if "luck" not in [c[1] for c in db.execute("PRAGMA table_info(users)")]:
+    db.execute("ALTER TABLE users ADD COLUMN luck INTEGER DEFAULT 0")
+    db.commit()
+
+
+def apply_chances(ch):
+    """ch: проценты Редкой, Эпика, Легенды, Мифа, Секрета. Обычной достаётся остаток."""
+    global SECRET
+    for i, c in enumerate(ch[:4], 1):
+        RARITY[i] = (RARITY[i][0], c, RARITY[i][2])
+    RARITY[0] = (RARITY[0][0], round(100 - sum(ch[:4]), 3), RARITY[0][2])
+    SECRET = (SECRET[0], ch[4], SECRET[2])
+
+
+saved = db.execute("SELECT val FROM settings WHERE key='chances'").fetchone()
+if saved:
+    apply_chances(json.loads(saved[0]))
 
 
 class GameError(Exception):
@@ -164,15 +184,17 @@ def value(s):
     return rarity(s["rarity"])[2] * KINDS[s["kind"]][2]
 
 
-def new_sim(uid, kind="sim"):
+def new_sim(uid, kind="sim", force=0):
     table = RARITY + [SECRET] if kind == "user" else RARITY
     weights = [x[1] for x in table]
     if kind == "user":
         weights[0] -= SECRET[1]
     for attempt in range(500):
-        if attempt % 50 == 0:   # коротких юзов мало: если редкость разобрали, крутим заново
+        if force:
+            r = force
+        elif attempt % 50 == 0:   # коротких юзов мало: если редкость разобрали, крутим заново
             r = random.choices(range(len(table)), weights=weights)[0]
-        t = make_tail(r)
+        t = "" if kind == "user" else make_tail(r)   # у юзов цифр нет, Секрета в make_tail тоже
         if kind == "user":
             number, label = make_nick(r), "NFT юз"
         elif kind == "num":
@@ -254,7 +276,12 @@ def game_action(uid, a, p):
                 raise GameError("Бесплатный ролл ещё не готов")
             spend(uid, KINDS[kind][1])
         db.execute("UPDATE users SET rolls=rolls+1 WHERE id=?", (uid,))
-        return {"sim": new_sim(uid, kind)}
+        luck = u["luck"]
+        if luck == 5 and kind != "user":      # секрет бывает только у юзов, гарант ждёт
+            luck = 0
+        if luck:
+            db.execute("UPDATE users SET luck=0 WHERE id=?", (uid,))
+        return {"sim": new_sim(uid, kind, luck)}
     if a == "daily":
         if u["daily_at"] > now:
             raise GameError("Бонус уже забран")
@@ -347,6 +374,24 @@ def admin_action(uid, a, p):
             add(pay["uid"], -pay["coins"])
         return {"msg": "Звёзды возвращены, игровые ₽ списаны"}
     with lock, db:
+        if a == "adm_luck":
+            target = num(p.get("uid") or uid, 1, 10**15)
+            level = num(p.get("level"), 0, 5)
+            if level not in (0, 3, 4, 5):
+                raise GameError("Гарант только на Легенду, Миф или Секрет")
+            if not db.execute("UPDATE users SET luck=? WHERE id=?", (level, target)).rowcount:
+                raise GameError("Игрок не найден")
+            return {"msg": "Гарант выдан" if level else "Гарант снят"}
+        if a == "adm_chances":
+            try:
+                ch = [float(str(x).replace(",", ".")) for x in p.get("ch", [])]
+            except (TypeError, ValueError):
+                raise GameError("Впиши числа")
+            if len(ch) != 5 or not all(0 <= x <= 100 for x in ch) or not sum(ch) <= 100:
+                raise GameError("Проценты от 0, в сумме не больше 100")
+            db.execute("INSERT OR REPLACE INTO settings VALUES('chances',?)", (json.dumps(ch),))
+            apply_chances(ch)
+            return {"msg": "Шансы обновлены, игроки видят новые"}
         if a in ("adm_coins", "adm_ban"):
             target = num(p.get("uid"), 1, 10**15)
             if not one("SELECT id FROM users WHERE id=?", target):
@@ -456,11 +501,11 @@ const hms=s=>[s/3600|0,(s/60|0)%60,s%60].map(x=>String(x).padStart(2,'0')).join(
 function sim(s,buttons='',cls=''){return `<div class="sim r${s.rarity} ${cls}"><div class="row"><span class="op">◉ ${esc(s.operator)}</span><span class="tag" style="text-align:right;padding-right:26px">${S.cfg.rarity[s.rarity][0]}</span></div><div class="n">${esc(s.number)}</div>${buttons}</div>`}
 const btn=(t,f,c='')=>`<button class="${c}" onclick="${f}">${t}</button>`;
 const views={
- drop(){const f=left('free_in'),d=left('daily_in'),K=S.cfg.kinds[kind],free=kind=='sim'&&!f;return `<div class="row" style="margin-bottom:10px">${Object.entries(S.cfg.kinds).map(([k,v])=>btn(v[0],`pick('${k}')`,k==kind?'':'ghost tab')).join('')}</div>`+(last?sim(last,'','pop'):`<div class="sim r0" id="ph"><span class="op">◉ ${K[0]}</span><div class="n">${{sim:'+7 ••• •••-••-••',num:'+888 ••• • •••',user:'@••••'}[kind]}</div></div>`)+
+ drop(){const f=left('free_in'),d=left('daily_in'),K=S.cfg.kinds[kind],free=kind=='sim'&&!f;return `${S.me.luck?`<div class="card">🎁 Гарант от админа: <b>${S.cfg.rarity[S.me.luck][0]}</b> на следующем прокруте${S.me.luck==5?' NFT юза':''}</div>`:''}<div class="row" style="margin-bottom:10px">${Object.entries(S.cfg.kinds).map(([k,v])=>btn(v[0],`pick('${k}')`,k==kind?'':'ghost tab')).join('')}</div>`+(last?sim(last,'','pop'):`<div class="sim r0" id="ph"><span class="op">◉ ${K[0]}</span><div class="n">${{sim:'+7 ••• •••-••-••',num:'+888 ••• • •••',user:'@••••'}[kind]}</div></div>`)+
   `<button class="big" id="roll" onclick="roll()">${free?'🎁 Выбить бесплатно':'🎲 Выбить за '+K[1]+' ₽'}</button>
   <div class="row">${btn(d?'Бонус через '+hms(d):'🎁 Бонус +'+S.cfg.daily,"act('daily')",'ghost')}</div>
   <div class="card" style="margin-top:12px">${f?'<small>Бесплатная симка через <b id="t">'+hms(f)+'</b></small>':''}
-  ${S.cfg.rarity.slice(0,kind=='user'?6:5).map((r,i)=>`<div class="row"><span>${r[0]}</span><span style="text-align:right">${kind=='user'&&!i?(r[1]-S.cfg.rarity[5][1]).toFixed(1):r[1]}% · ${r[2]*K[2]} ₽</span></div>`).join('')}</div>`},
+  ${S.cfg.rarity.slice(0,kind=='user'?6:5).map((r,i)=>`<div class="row"><span>${r[0]}</span><span style="text-align:right">${kind=='user'&&!i?+(r[1]-S.cfg.rarity[5][1]).toFixed(3):r[1]}% · ${r[2]*K[2]} ₽</span></div>`).join('')}</div>`},
  mine(){return S.sims.length?S.sims.map(s=>sim(s,`<div class="row">${s.price?btn('Снять ('+s.price+' ₽)',`act('unlist',{id:${s.id}})`,'ghost'):btn('На маркет',`lot(${s.id})`,'ghost')+btn('Продать '+S.cfg.rarity[s.rarity][2]*S.cfg.kinds[s.kind][2],`sell(${s.id})`,'ghost')}</div>`)).join(''):'<div class="card">Пока пусто. Выбей первую симку 🎲</div>'},
  market(){return `<small>Комиссия с продавца ${S.cfg.fee}%</small><h3></h3>`+(lots.length?lots.map(s=>sim(s,`<div class="row"><span class="tag">${esc(s.seller)}</span>${s.owner==S.me.id?btn('Снять',`act('unlist',{id:${s.id}})`,'ghost'):btn('Купить '+s.price+' ₽',`buy(${s.id},${s.price})`,'ghost')}</div>`)).join(''):'<div class="card">Лотов пока нет</div>')},
  top(){return '<h3>🏆 Богачи</h3>'+top_.map((u,i)=>`<div class="card row"><b>${i+1}. ${esc(u.name)}</b><span style="text-align:right">${u.coins} ₽ · ${u.sims} симок</span></div>`).join('')},
@@ -469,6 +514,8 @@ const views={
   <div class="card">👥 Друг по ссылке = +${S.cfg.ref} ₽<br><small>Ссылку даст команда /ref в боте</small></div>`},
  admin(){if(!adm)return '';const s=adm.stats;return `<div class="card">👤 ${s.users} игроков · 📶 ${s.sims} симок · 🏪 ${s.lots} лотов · ⭐ ${s.stars}</div>
   <div class="card"><b>Игрок</b><input id="uid" inputmode="numeric" placeholder="ID игрока"><input id="am" placeholder="₽ (можно с минусом)"><div class="row">${btn('Начислить',"admin('adm_coins',{uid:$('uid').value,amount:$('am').value})")}${btn('Бан / разбан',"admin('adm_ban',{uid:$('uid').value})",'ghost')}</div></div>
+  <div class="card"><b>🎯 Гарант на следующий прокрут</b><input id="luid" inputmode="numeric" placeholder="ID игрока (пусто = себе)"><div class="row">${[3,4,5].map(l=>btn(S.cfg.rarity[l][0],`admin('adm_luck',{uid:$('luid').value,level:${l}})`)).join('')}</div><div class="row" style="margin-top:8px">${btn('Снять гарант',"admin('adm_luck',{uid:$('luid').value,level:0})",'ghost')}</div><small>Секрет сработает на прокруте NFT юза. Игрок увидит, что получил гарант.</small></div>
+  <div class="card"><b>🎲 Шансы для всех, %</b>${[1,2,3,4,5].map(i=>`<div class="row"><span>${S.cfg.rarity[i][0]}</span><input class="ch" inputmode="decimal" value="${S.cfg.rarity[i][1]}"></div>`).join('')}<small>Обычной достаётся остаток до 100%</small><div class="row">${btn('Сохранить',"admin('adm_chances',{ch:[...document.querySelectorAll('.ch')].map(e=>e.value)})")}</div></div>
   <div class="card"><b>Промокод</b><input id="pc" placeholder="Код"><input id="pv" placeholder="Сумма ₽"><input id="pu" placeholder="Сколько активаций">${btn('Создать',"admin('adm_promo',{code:$('pc').value,coins:$('pv').value,uses:$('pu').value})")}${adm.promos.map(p=>`<div>${esc(p.code)}: ${p.coins} ₽, осталось ${p.uses}</div>`).join('')}</div>
   <div class="card"><b>Рассылка</b><textarea id="bc" rows="3"></textarea>${btn('Отправить всем',"ask('Отправить всем?',()=>admin('adm_broadcast',{text:$('bc').value}))")}</div>
   <h3>Донаты</h3>${adm.pays.map(p=>`<div class="card row"><span>${p.uid}<br>${p.stars} ⭐ → ${p.coins} ₽</span>${p.refunded?'<small>возвращён</small>':btn('Возврат',`ask('Вернуть звёзды?',()=>admin('adm_refund',{rid:${p.rid}}))`,'ghost')}</div>`).join('')||'<small>пока нет</small>'}
@@ -505,15 +552,15 @@ async function roll(){
  // по одной цифре; три последние тянут интригу
  let i=0;
  (function next(){
-  const rest=cells.length-i;
-  if(!rest){clearInterval(shuffle);return setTimeout(()=>reveal(j),600)}
-  if(rest<=3){cells[i].classList.add('hot')}
+  const rest=cells.length-i, lvl=x.rarity, big=lvl>=3;
+  if(!rest){clearInterval(shuffle);return setTimeout(()=>reveal(j),big?600:200)}
+  if(big&&rest<=3){cells[i].classList.add('hot')}
   setTimeout(()=>{
    const c=cells[i];c.textContent=chars[i];c.className='lock';i++;
-   tg&&tg.HapticFeedback.impactOccurred(rest<=3?'heavy':'medium');
-   el.classList.remove('hit');void el.offsetWidth;el.classList.add('hit');
+   tg&&tg.HapticFeedback.impactOccurred(big&&rest<=3?'heavy':'light');
+   if(lvl>=2){el.classList.remove('hit');void el.offsetWidth;el.classList.add('hit')}
    next();
-  },rest==1?1300:rest<=3?750:320);
+  },big?(rest==1?1500:rest<=3?850:350):lvl==2?220:80);
  })();
 }
 function reveal(j){
