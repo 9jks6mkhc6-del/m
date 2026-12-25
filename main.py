@@ -11,7 +11,7 @@
   4. BOT_TOKEN=123:abc WEBAPP_URL=https://... ADMIN_IDS=111,222 python3 simka_bot.py
      (или впиши значения прямо в блок НАСТРОЙКИ)
 
-Номера вымышленные: коды +7 0XX в России не выдаются.
+Номера случайные и игровые; могут случайно совпасть с настоящими.
 """
 import hashlib, hmac, json, os, random, sqlite3, threading, time
 import urllib.error, urllib.request
@@ -42,9 +42,7 @@ OPERATORS = ["Вжух", "Пельмень", "Кактус", "Космо"]
 KINDS = {"sim": ("Симка", ROLL_COST, 1), "num": ("NFT номер", 300, 3), "user": ("NFT юз", 300, 3)}
 ADJ = ["dark", "lucky", "crazy", "cosmo", "silent", "golden", "mega", "frost", "neon", "wild"]
 NOUN = ["fox", "wolf", "cat", "king", "boss", "ninja", "panda", "tiger", "raven", "shark"]
-# секретные юзы-слова (только для NFT юз)
-WORDS = ("mama papa love king gold boss cool star moon wolf fire lion hero cash rich baby "
-         "life dark good best luck team wave snow rain blue pink time game play").split()
+# 6-я редкость, только для NFT юз
 SECRET = ("Секрет", 0.1, 20000)
 
 # ───────────────────────── БАЗА ─────────────────────────
@@ -145,32 +143,17 @@ def make_tail(r):
 
 
 def make_nick(r):
-    """Юзы 4–12 символов. 4 буквы = редкие, чем красивее тем реже. r=5: слово."""
+    """Легенда, Миф и Секрет (r=3..5): 4 случайных символа. Остальные длиннее."""
     pick = random.choice
     abc = "abcdefghijklmnopqrstuvwxyz"
-    cons, vow = "bdfgklmnprstvz", "aeiou"
+    if r >= 3:
+        return "@" + pick(abc) + "".join(pick(abc + "0123456789") for _ in range(3))
+    lo, hi = ((9, 12), (7, 8), (5, 6))[r]
+    size = random.randint(lo, hi)
     while True:
-        if r == 5:
-            return "@" + pick(WORDS)
-        if r == 0:                                                 # 5–12 букв и цифр
-            size = random.randint(5, 12)
-            base = pick([pick(NOUN), pick(ADJ) + pick(NOUN)])
-            if len(base) > size:
-                continue
+        base = pick([pick(NOUN), pick(ADJ) + pick(NOUN)])
+        if len(base) <= size:
             return "@" + base + "".join(pick("0123456789") for _ in range(size - len(base)))
-        if r == 4:
-            name = pick(abc) * 4                                   # @aaaa
-        elif r == 3:
-            a, b = random.sample(abc, 2)
-            name = a + b + b + a                                   # @anna
-        elif r == 2:
-            name = (pick(cons) + pick(vow)) * 2                    # @nana
-        else:
-            name = pick(cons) + pick(vow) + pick(cons) + pick(vow)  # @togi
-            if name[:2] == name[2:]:
-                continue
-        if name not in WORDS:
-            return "@" + name
 
 
 def rarity(i):
@@ -195,7 +178,7 @@ def new_sim(uid, kind="sim"):
         elif kind == "num":
             number, label = f"+888 {t[:3]} {t[3]} {t[4:]}", "NFT номер"
         else:
-            number = f"+7 0{random.randint(0, 99):02d} {t[:3]}-{t[3:5]}-{t[5:]}"
+            number = f"+7 9{random.randint(0, 99):02d} {t[:3]}-{t[3:5]}-{t[5:]}"
             label = random.choice(OPERATORS)
         try:
             cur = db.execute("INSERT INTO sims(owner,number,operator,rarity,created,kind) VALUES(?,?,?,?,?,?)",
@@ -426,6 +409,18 @@ h1{font-size:20px}.coins{background:#ffffff18;padding:8px 14px;border-radius:20p
 .r2{background:linear-gradient(135deg,#f0d9ff,#ae6cf0)}.r3{background:linear-gradient(135deg,#fff0b0,#ffa51f)}
 .r4{background:linear-gradient(120deg,#ff7aa8,#ffd36e,#79f2b0,#72c8ff,#c590ff);background-size:300% 300%;animation:holo 4s linear infinite}
 .r5{background:linear-gradient(135deg,#111,#5b0f2e,#111);color:#ffd45c!important;box-shadow:0 0 24px #ff3d7f88;border:1px solid #ffd45c}
+.fx{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:8}
+.flash{position:absolute;inset:0;opacity:0;animation:flash .8s ease-out}@keyframes flash{15%{opacity:1}}
+.fx i{position:absolute;top:-14px;width:8px;height:13px;border-radius:2px;animation:fall 2s ease-in forwards}
+@keyframes fall{to{transform:translate(var(--x),105vh) rotate(720deg)}}
+.title{position:absolute;top:44%;width:100%;text-align:center;font-size:52px;font-weight:900;text-shadow:0 4px 20px #000;animation:title 2.2s forwards}
+@keyframes title{0%{transform:scale(3);opacity:0}15%{transform:scale(1);opacity:1}75%{opacity:1}100%{opacity:0;transform:translateY(-40px)}}
+.n b{display:inline-block;position:relative}
+.n b.roll{opacity:.35;filter:blur(1px)}
+.n b.hot{opacity:1;filter:none;color:#e0115f;animation:hot .25s infinite alternate}@keyframes hot{to{transform:scale(1.35)}}
+.n b.lock{animation:lock .45s ease-out}
+@keyframes lock{0%{transform:translateY(-26px) scale(2.4);color:#e0115f;text-shadow:0 0 18px #ff5fa2}60%{transform:translateY(3px) scale(.9)}100%{transform:none}}
+.hit{animation:hit .2s}@keyframes hit{40%{transform:scale(1.035)}}
 @keyframes holo{50%{background-position:100% 50%}}
 .op{font-weight:800}.tag{font-size:12px;opacity:.65}
 .n{font:800 clamp(19px,6.4vw,28px) ui-monospace,Menlo,monospace;margin:14px 0 10px;white-space:nowrap}
@@ -461,7 +456,7 @@ const hms=s=>[s/3600|0,(s/60|0)%60,s%60].map(x=>String(x).padStart(2,'0')).join(
 function sim(s,buttons='',cls=''){return `<div class="sim r${s.rarity} ${cls}"><div class="row"><span class="op">◉ ${esc(s.operator)}</span><span class="tag" style="text-align:right;padding-right:26px">${S.cfg.rarity[s.rarity][0]}</span></div><div class="n">${esc(s.number)}</div>${buttons}</div>`}
 const btn=(t,f,c='')=>`<button class="${c}" onclick="${f}">${t}</button>`;
 const views={
- drop(){const f=left('free_in'),d=left('daily_in'),K=S.cfg.kinds[kind],free=kind=='sim'&&!f;return `<div class="row" style="margin-bottom:10px">${Object.entries(S.cfg.kinds).map(([k,v])=>btn(v[0],`pick('${k}')`,k==kind?'':'ghost tab')).join('')}</div>`+(last?sim(last,'','pop'):`<div class="sim r0" id="ph"><span class="op">◉ ${K[0]}</span><div class="n">${{sim:'+7 0•• •••-••-••',num:'+888 ••• • •••',user:'@••••'}[kind]}</div></div>`)+
+ drop(){const f=left('free_in'),d=left('daily_in'),K=S.cfg.kinds[kind],free=kind=='sim'&&!f;return `<div class="row" style="margin-bottom:10px">${Object.entries(S.cfg.kinds).map(([k,v])=>btn(v[0],`pick('${k}')`,k==kind?'':'ghost tab')).join('')}</div>`+(last?sim(last,'','pop'):`<div class="sim r0" id="ph"><span class="op">◉ ${K[0]}</span><div class="n">${{sim:'+7 ••• •••-••-••',num:'+888 ••• • •••',user:'@••••'}[kind]}</div></div>`)+
   `<button class="big" id="roll" onclick="roll()">${free?'🎁 Выбить бесплатно':'🎲 Выбить за '+K[1]+' ₽'}</button>
   <div class="row">${btn(d?'Бонус через '+hms(d):'🎁 Бонус +'+S.cfg.daily,"act('daily')",'ghost')}</div>
   <div class="card" style="margin-top:12px">${f?'<small>Бесплатная симка через <b id="t">'+hms(f)+'</b></small>':''}
@@ -496,10 +491,40 @@ async function admin(a,p){const j=await api(a,p);if(j)await go('admin')}
 async function roll(){
  const free=kind=='sim'&&!left('free_in'),b=$('roll');b.disabled=true;
  const j=await api('roll',{free,kind});if(!j){b.disabled=false;return}
- const el=document.querySelector('.sim');el.classList.add('spin');const n=el.querySelector('.n');
- busy=true;$('nav').style.pointerEvents='none';
- const i=setInterval(()=>n.textContent=kind=='user'?'@'+Math.random().toString(36).slice(2,6):kind=='num'?'+888 '+String(Math.random()).slice(2,5)+' '+String(Math.random()).slice(5,6)+' '+String(Math.random()).slice(6,9):'+7 0'+String(Math.random()).slice(2,4)+' '+String(Math.random()).slice(2,5)+'-'+String(Math.random()).slice(2,4)+'-'+String(Math.random()).slice(2,4),60);
- setTimeout(()=>{clearInterval(i);busy=false;$('nav').style.pointerEvents='';last=j.sim;tg&&tg.HapticFeedback.notificationOccurred('success');render()},1300);
+ const el=document.querySelector('.sim'),n=el.querySelector('.n'),x=j.sim,text=x.number;
+ busy=true;$('nav').style.pointerEvents=$('main').style.pointerEvents='none';
+ el.className='sim r0 spin';el.querySelector('.op').textContent='◉ Крутим…';
+ const tag=el.querySelector('.tag');if(tag)tag.textContent='???';
+ const set=kind=='user'?'abcdefghijklmnopqrstuvwxyz0123456789':'0123456789';
+ const rnd=()=>set[Math.random()*set.length|0];
+ const keep=kind=='user'?1:kind=='num'?5:2;   // префикс не крутится
+ n.innerHTML=[...text].map((c,i)=>`<b class="${i<keep||!/[a-z0-9]/i.test(c)?'fix':'roll'}">${c==' '?'&nbsp;':c}</b>`).join('');
+ const cells=[...n.querySelectorAll('.roll')], chars=cells.map(e=>e.textContent);
+ const shuffle=setInterval(()=>cells.forEach(e=>{if(e.className=='roll')e.textContent=rnd()}),55);
+ el.classList.remove('spin');
+ // по одной цифре; три последние тянут интригу
+ let i=0;
+ (function next(){
+  const rest=cells.length-i;
+  if(!rest){clearInterval(shuffle);return setTimeout(()=>reveal(j),600)}
+  if(rest<=3){cells[i].classList.add('hot')}
+  setTimeout(()=>{
+   const c=cells[i];c.textContent=chars[i];c.className='lock';i++;
+   tg&&tg.HapticFeedback.impactOccurred(rest<=3?'heavy':'medium');
+   el.classList.remove('hit');void el.offsetWidth;el.classList.add('hit');
+   next();
+  },rest==1?1300:rest<=3?750:320);
+ })();
+}
+function reveal(j){
+ busy=false;$('nav').style.pointerEvents=$('main').style.pointerEvents='';last=j.sim;
+ tg&&tg.HapticFeedback.notificationOccurred('success');render();
+ const r=last.rarity,color=['#cfd8d5','#57c5ee','#ae6cf0','#ffa51f','#ff5fa2','#ffd45c'][r];
+ const fx=document.createElement('div');fx.className='fx';
+ fx.innerHTML=`<div class="flash" style="background:radial-gradient(circle,${color}aa,transparent 70%)"></div>`+
+  (r?`<div class="title" style="color:${color}">${S.cfg.rarity[r][0]}!</div>`:'')+
+  Array.from({length:[0,30,50,80,120,160][r]},(_,i)=>`<i style="left:${Math.random()*100}%;background:${i%3?color:'#fff'};animation-delay:${Math.random()*.6}s;--x:${Math.random()*160-80}px"></i>`).join('');
+ document.body.appendChild(fx);setTimeout(()=>fx.remove(),2800);
 }
 function pick(k){if(busy)return;kind=k;last=null;render()}
 function sell(id){ask('Продать боту?',()=>act('sell',{id}))}
@@ -603,7 +628,7 @@ def handle_update(up, botname):
         else:
             say("Формат: /reply ID текст")
     elif cmd == "/terms":
-        say("₽ и номера — игровые: не настоящие телефонные номера, на деньги не меняются. "
+        say("₽ и номера — игровые: это не SIM-карты и не права на номер, на деньги ₽ не меняются. Не звони и не пиши по выпавшим номерам: они случайные и могут принадлежать чужим людям. "
             "Донат — покупка игровых ₽ за Telegram Stars. Вопросы по оплате: /paysupport")
     else:
         say(f"Привет, {name}! 📶\nВыбивай красивые номера, собирай коллекцию и торгуй на маркете.",
