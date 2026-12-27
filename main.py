@@ -118,6 +118,8 @@ if "auc" not in [c[1] for c in db.execute("PRAGMA table_info(sims)")]:
     db.execute("ALTER TABLE sims ADD COLUMN auc INTEGER DEFAULT 0")
 if "streak" not in [c[1] for c in db.execute("PRAGMA table_info(users)")]:
     db.execute("ALTER TABLE users ADD COLUMN streak INTEGER DEFAULT 0")
+if "luck_kind" not in [c[1] for c in db.execute("PRAGMA table_info(users)")]:
+    db.execute("ALTER TABLE users ADD COLUMN luck_kind TEXT DEFAULT ''")
 db.execute("UPDATE users SET coins=0 WHERE coins<0")
 # один раз сбрасываем старые сохранённые шансы, чтобы заработали новые
 if not db.execute("SELECT 1 FROM settings WHERE key='v3'").fetchone():
@@ -275,7 +277,7 @@ def new_sim(uid, kind="sim", force=0):
     weights[0] = max(0, weights[0] - SECRET[1])
     for attempt in range(500):
         if force:
-            r = force
+            r = max(force, 0)          # -1 = гарант на Обычную
         elif attempt % 50 == 0:   # коротких юзов мало: если редкость разобрали, крутим заново
             r = random.choices(range(len(table)), weights=weights)[0]
         t = "" if kind == "user" else make_tail(r)
@@ -464,7 +466,7 @@ def state(uid):
             "ach": progress(uid), "quests": quest_list(uid), "bot": BOTNAME,
             "channel": CHANNEL if CHANNEL and not one("SELECT 1 x FROM claimed WHERE uid=? AND key='sub'", uid) else "",
             "sub_bonus": SUB_BONUS,
-            "trades": rows("""SELECT t.id, t.src, t.dst, u.name, a.number give, b.number want FROM trades t
+            "trades": rows("""SELECT t.id, t.src, t.dst, u.name, a.number give, b.number want, a.rarity gr, b.rarity wr FROM trades t
                 JOIN users u ON u.id=CASE WHEN t.src=? THEN t.dst ELSE t.src END
                 JOIN sims a ON a.id=t.give JOIN sims b ON b.id=t.want
                 WHERE t.src=? OR t.dst=? ORDER BY t.id DESC""", uid, uid, uid)}
@@ -500,8 +502,10 @@ def game_action(uid, a, p):
         db.execute("UPDATE daily SET rolls=rolls+1 WHERE day=?", (day,))
         bump(uid, "roll")
         luck = u["luck"]
+        if u["luck_kind"] and u["luck_kind"] != kind:
+            luck = 0                      # гарант ждёт прокрут своего типа
         if luck:
-            db.execute("UPDATE users SET luck=0 WHERE id=?", (uid,))
+            db.execute("UPDATE users SET luck=0, luck_kind='' WHERE id=?", (uid,))
         sim = new_sim(uid, kind, luck)
         dropped(uid, sim)
         return {"sim": sim}
@@ -525,17 +529,27 @@ def game_action(uid, a, p):
         s, to = mine(uid, p.get("id")), player_id(uid, p.get("to"))
         move(s["id"], to)
         return {"msg": "Подарок отправлен 🎁", "notify": (to, f"🎁 {u['name']} дарит тебе {s['number']}")}
+    if a == "trade_users":
+        q = str(p.get("q", "")).strip()[:32]
+        return {"people": rows("""SELECT u.id, u.name, COUNT(s.id) n, MAX(s.rarity) best FROM users u
+                JOIN sims s ON s.owner=u.id AND s.auc=0 WHERE u.id!=? AND u.banned=0
+                AND (?='' OR instr(u.name, ?)>0 OR CAST(u.id AS TEXT)=?)
+                GROUP BY u.id ORDER BY u.seen DESC LIMIT 30""", uid, q, q, q)}
+    if a == "trade_items":
+        to = player_id(uid, p.get("to"))
+        return {"items": rows("SELECT * FROM sims WHERE owner=? AND auc=0 ORDER BY rarity DESC, id DESC LIMIT 100", to)}
     if a == "trade_new":
         s, to = mine(uid, p.get("id")), player_id(uid, p.get("to"))
-        want = one("SELECT * FROM sims WHERE owner=? AND lower(number)=lower(?) AND auc=0",
-                   to, str(p.get("want", "")).strip())
+        want = one("SELECT * FROM sims WHERE id=? AND owner=? AND auc=0", num(p.get("want"), 1, 10**12), to)
         if not want:
-            raise GameError("У этого игрока нет такого номера или юза")
+            raise GameError("Этого предмета у игрока уже нет")
+        if one("SELECT 1 x FROM trades WHERE src=? AND give=? AND want=?", uid, s["id"], want["id"]):
+            raise GameError("Такое предложение уже отправлено")
         if one("SELECT COUNT(*) c FROM trades WHERE src=?", uid)["c"] >= 10:
             raise GameError("Слишком много предложений, отмени старые")
         db.execute("INSERT INTO trades(src,dst,give,want,at) VALUES(?,?,?,?,?)", (uid, to, s["id"], want["id"], now))
         return {"msg": "Предложение отправлено",
-                "notify": (to, f"🔁 {u['name']} предлагает {s['number']} за твой {want['number']}. Ответь в Профиль → Обмены")}
+                "notify": (to, f"🔁 {u['name']} предлагает {s['number']} за твой {want['number']}. Ответь во вкладке «Обмен»")}
     if a in ("trade_ok", "trade_no"):
         t = one("SELECT * FROM trades WHERE id=? AND (src=? OR dst=?)", num(p.get("id"), 1, 10**12), uid, uid)
         if not t:
@@ -782,10 +796,11 @@ def admin_action(uid, a, p):
 
     if a == "adm_bonus":
         amount = num(p.get("amount"), 1, 10**6)
+        text = str(p.get("text", "")).strip()[:1000] or "🎉 Бонус всем игрокам!"
         with lock, db:
             n = db.execute("UPDATE users SET coins=coins+? WHERE banned=0", (amount,)).rowcount
             log(uid, f"Бонус всем: +{amount} ₽ ({n} игроков)")
-        later(broadcast, f"🎉 Бонус всем игрокам: +{amount} ₽! Заходи крутить.", uid)
+        later(broadcast, f"{text}\n💸 +{amount} ₽ уже на балансе", uid)
         return {"msg": f"Выдано {n} игрокам"}
 
     notify = None
@@ -808,10 +823,17 @@ def admin_action(uid, a, p):
                 db.execute("DELETE FROM trades WHERE src=? OR dst=?", (t, t))
             log(uid, f"Бан/разбан {t}")
         elif a == "adm_luck":
-            t, level = num(p.get("uid") or uid, 1, 10**15), num(p.get("level"), 0, 5)
-            if not db.execute("UPDATE users SET luck=? WHERE id=?", (level, t)).rowcount:
-                raise GameError("Игрок не найден")
-            log(uid, f"Гарант {rarity(level)[0] if level else 'снят'} игроку {t}")
+            t = num(p.get("uid") or uid, 1, 10**15)
+            level = num(p.get("rarity"), -1, 5)          # -1 = снять
+            kind = str(p.get("kind") or "")
+            if kind and kind not in KINDS:
+                raise GameError("Нет такого типа")
+            luck = 0 if level < 0 else (level or -1)
+            if not db.execute("UPDATE users SET luck=?, luck_kind=? WHERE id=?",
+                              (luck, kind if luck else "", t)).rowcount:
+                raise GameError("Игрок не найден. Он должен хоть раз запустить бота")
+            what = f"{rarity(level)[0]}, {KINDS[kind][0] if kind else 'любой тип'}" if luck else "снят"
+            log(uid, f"Гарант ({what}) игроку {t}")
         elif a == "adm_gift":
             t, level, kind = target(), num(p.get("level"), 0, 5), str(p.get("kind"))
             if kind not in KINDS:
@@ -916,45 +938,75 @@ HTML = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <title>Симка Дроп</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-body{font:15px system-ui,sans-serif;color:#f3f7f5;background:radial-gradient(circle at 50% -10%,#14594a,#07130f 60%) fixed;min-height:100vh;padding:14px 14px 100px}
-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
-h1{font-size:20px}.coins{background:#ffffff18;padding:8px 14px;border-radius:20px;font-weight:700;color:#ffd45c}
-.card{background:#ffffff10;border:1px solid #ffffff18;border-radius:18px;padding:14px;margin-bottom:10px}
-.sim{position:relative;border-radius:18px;padding:16px;margin-bottom:10px;color:#111;clip-path:polygon(0 0,88% 0,100% 24%,100% 100%,0 100%)}
-.r0{background:linear-gradient(135deg,#eef1f0,#c3cbc8)}.r1{background:linear-gradient(135deg,#d4f6ff,#57c5ee)}
-.r2{background:linear-gradient(135deg,#f0d9ff,#ae6cf0)}.r3{background:linear-gradient(135deg,#fff0b0,#ffa51f)}
+:root{--mint:#3df2b0;--gold:#ffd45c;--line:#ffffff17;--glass:#ffffff0d}
+body{font:15px/1.4 system-ui,-apple-system,sans-serif;color:#eef4ff;background:#080b18;min-height:100vh;padding:12px 14px calc(104px + env(safe-area-inset-bottom));overflow-x:hidden}
+body:before,body:after{content:'';position:fixed;width:120vw;height:120vw;border-radius:50%;z-index:-1;filter:blur(70px);opacity:.34;animation:drift 14s ease-in-out infinite alternate}
+body:before{background:radial-gradient(#6d4bff,transparent 65%);top:-50vw;left:-40vw}
+body:after{background:radial-gradient(#00c896,transparent 65%);bottom:-40vw;right:-50vw;animation-delay:-7s}
+@keyframes drift{to{transform:translate(12vw,8vw) scale(1.15)}}
+header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:8px}
+h1{font-size:21px;font-weight:900;letter-spacing:-.5px;background:linear-gradient(90deg,var(--mint),#8ab4ff,#d28bff);-webkit-background-clip:text;background-clip:text;color:transparent;white-space:nowrap}
+.pill{background:var(--glass);border:1px solid var(--line);color:#fff;padding:8px 12px;border-radius:99px;font-weight:800}
+#coins{color:var(--gold);display:flex;align-items:center;gap:7px}#coins i{font-style:normal;background:var(--gold);color:#241a00;width:18px;height:18px;border-radius:50%;line-height:17px;text-align:center}
+.card{background:linear-gradient(160deg,#ffffff14,#ffffff08);border:1px solid var(--line);border-radius:22px;padding:15px;margin-bottom:11px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+.sim{position:relative;border-radius:22px;padding:18px;margin-bottom:11px;color:#0c1020;overflow:hidden;box-shadow:0 12px 30px #0007,inset 0 1px 0 #fff9}
+.sim:after{content:'';position:absolute;top:-60%;left:-70%;width:45%;height:220%;background:linear-gradient(90deg,transparent,#ffffff80,transparent);transform:rotate(22deg);animation:shine 5s ease-in-out infinite;pointer-events:none}
+@keyframes shine{0%,60%{left:-70%}100%{left:160%}}
+.chip{display:block;width:38px;height:28px;border-radius:7px;margin-top:10px;background:linear-gradient(135deg,#ffe9a3,#c99a2e);box-shadow:inset 0 0 0 1px #0003;position:relative}
+.chip:before{content:'';position:absolute;inset:8px 0;border-block:1px solid #0004}.chip:after{content:'';position:absolute;inset:0 13px;border-inline:1px solid #0004}
+.r0{background:linear-gradient(135deg,#f3f6fb,#b9c3d6)}.r1{background:linear-gradient(135deg,#dcf7ff,#4fc3f7)}
+.r2{background:linear-gradient(135deg,#f3ddff,#a96cff)}.r3{background:linear-gradient(135deg,#fff3b8,#ff9d1f)}
 .r4{background:linear-gradient(120deg,#ff7aa8,#ffd36e,#79f2b0,#72c8ff,#c590ff);background-size:300% 300%;animation:holo 4s linear infinite}
-.r5{background:linear-gradient(135deg,#111,#5b0f2e,#111);color:#ffd45c!important;box-shadow:0 0 24px #ff3d7f88;border:1px solid #ffd45c}
+.r5{background:linear-gradient(135deg,#0b0b12,#6b1038,#0b0b12);color:var(--gold);box-shadow:0 0 34px #ff3d7f77,inset 0 0 0 1px var(--gold)}
+@keyframes holo{50%{background-position:100% 50%}}
+.hero{min-height:178px;display:flex;flex-direction:column;justify-content:space-between}
+.op{font-weight:900}.tag{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:1px;opacity:.7}
+.head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.n{font:800 clamp(19px,6.3vw,29px) ui-monospace,Menlo,monospace;margin:12px 0;white-space:nowrap;position:relative;z-index:1}
+.n b{display:inline-block;position:relative}.n b.roll{opacity:.35;filter:blur(1px)}
+.n b.hot{opacity:1;filter:none;color:#e0115f;animation:hot .25s infinite alternate}@keyframes hot{to{transform:scale(1.35)}}
+.n b.lock{animation:lock .45s ease-out}
+@keyframes lock{0%{transform:translateY(-26px) scale(2.4);color:#e0115f;text-shadow:0 0 18px #ff5fa2}60%{transform:translateY(3px) scale(.9)}100%{transform:none}}
+.hit{animation:hit .2s}@keyframes hit{40%{transform:scale(1.035)}}
+.spin{animation:sh .12s linear infinite}@keyframes sh{50%{transform:translateX(4px)}}
+.pop{animation:pop .5s}@keyframes pop{0%{transform:scale(.75);opacity:0}70%{transform:scale(1.04)}}
+button{font:800 14px system-ui,-apple-system,sans-serif;border:0;border-radius:15px;padding:12px 14px;background:linear-gradient(135deg,#3df2b0,#22c7e8);color:#04221d;cursor:pointer;position:relative;z-index:1;transition:transform .1s}
+button:active{transform:scale(.95)}button:disabled{opacity:.45}
+.ghost{background:#0c10201c;color:inherit}.card .ghost,.tab{background:#ffffff14!important;color:#fff!important;border:1px solid var(--line)}.r5 .ghost{background:#ffffff1f}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1}
+.seg{display:flex;gap:4px;background:#00000045;border:1px solid var(--line);border-radius:18px;padding:4px;margin-bottom:11px}
+.seg button{flex:1;background:none;color:#93a0c0;padding:10px 2px;font-size:13px}.seg button.on{background:#ffffff1f;color:#fff;box-shadow:0 2px 10px #0005}
+.big{width:100%;font-size:19px;padding:19px;margin:2px 0 9px;border-radius:20px;background:linear-gradient(110deg,#3df2b0,#22c7e8,#8b7bff,#3df2b0);background-size:250% 100%;animation:flow 4s linear infinite;box-shadow:0 10px 34px #22c7e855}
+@keyframes flow{to{background-position:250% 0}}
+.odds{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}
+.odd{border-radius:14px;padding:9px 6px;text-align:center;color:#0c1020;font-size:11px;font-weight:700}.odd b{display:block;font-size:17px}
+.odd.r5{color:var(--gold)}.odd .mono{display:block;font-size:13px;margin:3px 0}
+.list{display:flex;align-items:center;gap:11px;cursor:pointer}.list>span:nth-child(2){flex:1;min-width:0;overflow-wrap:anywhere}
+.ava{width:40px;height:40px;flex:none;border-radius:14px;display:flex;align-items:center;justify-content:center;font-weight:900;background:linear-gradient(135deg,#8b7bff,#22c7e8)}
+.mono{font:800 15px ui-monospace,Menlo,monospace}.dot{width:12px;height:38px;border-radius:6px;flex:none}
+.pick{outline:2px solid var(--mint);background:#3df2b01f}
+input,textarea,select{width:100%;font:15px system-ui;padding:13px;margin:5px 0;border-radius:14px;border:1px solid var(--line);background:#00000055;color:#fff;outline:none;position:relative;z-index:1}
+input:focus,textarea:focus,select:focus{border-color:var(--mint)}
+nav{position:fixed;left:10px;right:10px;bottom:max(10px,env(safe-area-inset-bottom));display:flex;background:#121830e8;border:1px solid var(--line);border-radius:26px;padding:6px;z-index:4;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);box-shadow:0 10px 40px #000a}
+nav button{flex:1;min-width:0;background:none;color:#7f8bac;font-size:10px;padding:8px 0;border-radius:19px}nav button.on{background:linear-gradient(160deg,#3df2b033,#8b7bff33);color:#fff}
+nav span{display:block;font-size:20px;position:relative}nav .on span{transform:translateY(-2px) scale(1.12)}
+.badge{position:absolute;top:0;margin-left:-2px;width:9px;height:9px;border-radius:50%;background:#ff4d7d}
+#sheet{position:fixed;inset:0;background:#0009;z-index:6;display:none;align-items:flex-end}#sheet.on{display:flex}
+#sbody{width:100%;max-height:88vh;overflow:auto;background:#10152b;border-radius:28px 28px 0 0;border-top:1px solid var(--line);padding:16px 14px calc(18px + env(safe-area-inset-bottom));animation:up .25s ease-out}
+@keyframes up{from{transform:translateY(100%)}}
+.acts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+h3{margin:16px 2px 9px}small{opacity:.6}
+.bar{height:9px;border-radius:9px;background:#00000060;margin:8px 0;overflow:hidden}.bar u{display:block;height:100%;background:linear-gradient(90deg,#3df2b0,#8b7bff)}
 .fx{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:8}
 .flash{position:absolute;inset:0;opacity:0;animation:flash .8s ease-out}@keyframes flash{15%{opacity:1}}
 .fx i{position:absolute;top:-14px;width:8px;height:13px;border-radius:2px;animation:fall 2s ease-in forwards}
 @keyframes fall{to{transform:translate(var(--x),105vh) rotate(720deg)}}
 .title{position:absolute;top:44%;width:100%;text-align:center;font-size:52px;font-weight:900;text-shadow:0 4px 20px #000;animation:title 2.2s forwards}
 @keyframes title{0%{transform:scale(3);opacity:0}15%{transform:scale(1);opacity:1}75%{opacity:1}100%{opacity:0;transform:translateY(-40px)}}
-.n b{display:inline-block;position:relative}
-.n b.roll{opacity:.35;filter:blur(1px)}
-.n b.hot{opacity:1;filter:none;color:#e0115f;animation:hot .25s infinite alternate}@keyframes hot{to{transform:scale(1.35)}}
-.n b.lock{animation:lock .45s ease-out}
-@keyframes lock{0%{transform:translateY(-26px) scale(2.4);color:#e0115f;text-shadow:0 0 18px #ff5fa2}60%{transform:translateY(3px) scale(.9)}100%{transform:none}}
-.hit{animation:hit .2s}@keyframes hit{40%{transform:scale(1.035)}}
-@keyframes holo{50%{background-position:100% 50%}}
-.op{font-weight:800}.tag{font-size:12px;opacity:.65}
-.n{font:800 clamp(19px,6.4vw,28px) ui-monospace,Menlo,monospace;margin:14px 0 10px;white-space:nowrap}
-button{font:700 14px system-ui;border:0;border-radius:12px;padding:11px 14px;background:#2ee6a0;color:#04231a;cursor:pointer}
-button:disabled{opacity:.45}.ghost{background:#0000001f;color:inherit}.tab{background:#ffffff1c!important;color:#fff!important}.card .ghost{background:#ffffff1c;color:#fff}
-.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1}
-.big{width:100%;font-size:19px;padding:18px;margin:6px 0;box-shadow:0 8px 30px #2ee6a055}
-select,input,textarea{width:100%;font:15px system-ui;padding:11px;margin:4px 0;border-radius:12px;border:1px solid #ffffff30;background:#00000040;color:#fff}
-nav{position:fixed;left:8px;right:8px;bottom:max(8px,env(safe-area-inset-bottom));display:flex;background:#0d211bee;border-radius:20px;padding:5px;z-index:2}
-nav button{flex:1;min-width:0;background:none;color:#8aa89d;font-size:11px;padding:8px 0}nav button.on{background:#ffffff18;color:#fff}
-nav span{display:block;font-size:19px}h3{margin:14px 0 8px}small{opacity:.6}
-.bar{height:8px;border-radius:8px;background:#00000050;margin:7px 0;overflow:hidden}.bar u{display:block;height:100%;background:#2ee6a0}
-.spin{animation:sh .12s linear infinite}@keyframes sh{50%{transform:translateX(4px)}}
-.pop{animation:pop .5s}@keyframes pop{0%{transform:scale(.7);opacity:0}70%{transform:scale(1.04)}}
-#toast{position:fixed;top:10px;left:20px;right:20px;background:#fff;color:#111;padding:12px;border-radius:14px;text-align:center;font-weight:700;display:none;z-index:9}
+#toast{position:fixed;top:12px;left:20px;right:20px;background:#fff;color:#0c1020;padding:13px;border-radius:16px;text-align:center;font-weight:800;display:none;z-index:9;box-shadow:0 10px 30px #0008}
 </style></head><body>
-<header><h1>📶 Симка Дроп</h1><div style="display:flex;gap:6px"><button class="coins" id="snd" onclick="mute()"></button><div class="coins" id="coins">…</div></div></header>
-<main id="main"><div class="card">Загрузка…</div></main><div id="toast"></div><nav id="nav"></nav>
+<header><h1>СИМКА ДРОП</h1><div style="display:flex;gap:6px"><button class="pill" id="snd" onclick="mute()"></button><button class="pill" id="coins" onclick="go('shop')">…</button></div></header>
+<main id="main"><div class="card">Загрузка…</div></main><div id="toast"></div><div id="sheet" onclick="if(event.target==this)closeS()"><div id="sbody"></div></div><nav id="nav"></nav>
 <script>
 const tg=window.Telegram&&Telegram.WebApp, $=i=>document.getElementById(i);
 let S,kind='sim',tab='drop',lots=[],top_=[],feed=[],adm,last,busy=false,loadedAt=0;
@@ -966,10 +1018,30 @@ function mute(){quiet=!quiet;try{localStorage.setItem('quiet',quiet?'1':'0')}cat
 function share(id){const s=S.sims.find(x=>x.id==id),link='https://t.me/'+S.bot+'?start=r'+S.me.id;
  const url='https://t.me/share/url?url='+encodeURIComponent(link)+'&text='+encodeURIComponent('Смотри, что я выбил: '+s.number+' ('+S.cfg.rarity[s.rarity][0]+') 🔥 Попробуй сам!');
  tg&&tg.openTelegramLink?tg.openTelegramLink(url):open(url)}
-function form(id,body,ok,fn){$('main').innerHTML=sim(S.sims.find(s=>s.id==id))+`<div class="card">${body}<div class="row">${btn(ok,fn)}${btn('Отмена','render()','ghost')}</div></div>`;scrollTo(0,0)}
-const giftF=id=>form(id,'<input id="to" inputmode="numeric" placeholder="ID игрока (узнать: /id)">','🎁 Подарить',`ask('Подарить навсегда?',()=>act('gift',{id:${id},to:$('to').value}))`);
-const tradeF=id=>form(id,'<input id="to" inputmode="numeric" placeholder="ID игрока"><input id="want" placeholder="Какой его номер или юз хочешь">','🔁 Предложить',`act('trade_new',{id:${id},to:$('to').value,want:$('want').value})`);
-const aucF=id=>form(id,'<input id="st" inputmode="numeric" placeholder="Стартовая ставка ₽"><select id="hr"><option value="1">1 час</option><option value="6">6 часов</option><option value="24">24 часа</option></select>','🔨 Начать',`act('auc_new',{id:${id},price:$('st').value,hours:$('hr').value})`);
+function openS(h){$('sbody').innerHTML=h;$('sheet').className='on'}
+function closeS(){$('sheet').className=''}
+const item=id=>S.sims.find(s=>s.id==id);
+const price=s=>S.cfg.rarity[s.rarity][2]*S.cfg.kinds[s.kind][2];
+function actions(id){const s=item(id);if(!s)return;openS(sim(s)+(s.auc?'<div class="card">🔨 Предмет на аукционе, дождись окончания</div>':`<div class="acts">
+ ${btn('📤 Похвастаться',`share(${id})`)}${btn('🔁 Обменять',`tradeWith(${id})`)}
+ ${s.price?btn('🏪 Снять с маркета',`closeS();act('unlist',{id:${id}})`,'tab'):btn('🏪 На маркет',`lot(${id})`,'tab')}${btn('🔨 На аукцион',`aucF(${id})`,'tab')}
+ ${btn('🎁 Подарить',`giftF(${id})`,'tab')}${btn('💰 Продать за '+price(s)+' ₽',`closeS();sell(${id})`,'tab')}</div>`)+`<div class="row" style="margin-top:8px">${btn('Закрыть','closeS()','tab')}</div>`)}
+function form(id,body,ok,fn){openS(sim(item(id))+`<div class="card">${body}<div class="row">${btn(ok,fn)}${btn('Назад',`actions(${id})`,'ghost')}</div></div>`)}
+const lot=id=>form(id,'<input id="pr" inputmode="numeric" placeholder="Цена в игровых ₽">','Выставить',`done('list',{id:${id},price:$('pr').value})`);
+const giftF=id=>form(id,'<input id="to" inputmode="numeric" placeholder="ID игрока (узнать: /id)">','🎁 Подарить',`ask('Подарить навсегда?',()=>done('gift',{id:${id},to:$('to').value}))`);
+const aucF=id=>form(id,'<input id="st" inputmode="numeric" placeholder="Стартовая ставка ₽"><select id="hr"><option value="1">1 час</option><option value="6">6 часов</option><option value="24">24 часа</option></select>','🔨 Начать',`done('auc_new',{id:${id},price:$('st').value,hours:$('hr').value})`);
+async function done(a,p){const j=await api(a,p);if(j){closeS();last=null;await go(tab)}}
+// обмен: игрок → что хочу → что отдаю
+let tr={step:0},people=[],theirs=[];
+const row=(s,fn,cls='')=>`<div class="card list ${cls}" onclick="${fn}"><i class="dot r${s.rarity}"></i><span><span class="mono">${esc(s.number)}</span><br><small>${S.cfg.rarity[s.rarity][0]} · ${S.cfg.kinds[s.kind][0]}</small></span></div>`;
+async function findP(){const j=await api('trade_users',{q:$('tq')?$('tq').value:''});if(j){people=j.people;render()}}
+async function pickP(i){const u=people[i],j=await api('trade_items',{to:u.id});if(j){theirs=j.items;tr={step:1,user:u,give:tr.give};render();scrollTo(0,0)}}
+function pickW(i){tr.want=theirs[i];tr.step=2;render();scrollTo(0,0)}
+function pickG(id){tr.give=id;render()}
+function trBack(){tr.step--;render()}
+function trReset(){tr={step:0};go('trade')}
+function tradeWith(id){closeS();tr={step:0,give:id};go('trade')}
+async function sendTrade(){const j=await api('trade_new',{id:tr.give,to:tr.user.id,want:tr.want.id});if(j){tr={step:0};await go('trade')}}
 function bid(id){act('auc_bid',{id,amount:$('bid'+id).value})}
 function setM(k){mview=k;go('market')}
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
@@ -984,7 +1056,7 @@ async function api(a,p={}){
 }
 const left=k=>Math.max(0,S[k]-Math.floor((Date.now()-loadedAt)/1000));
 const hms=s=>[s/3600|0,(s/60|0)%60,s%60].map(x=>String(x).padStart(2,'0')).join(':');
-function sim(s,buttons='',cls=''){return `<div class="sim r${s.rarity} ${cls}"><div class="row"><span class="op">◉ ${esc(s.operator)}</span><span class="tag" style="text-align:right;padding-right:26px">${S.cfg.rarity[s.rarity][0]}</span></div><div class="n">${esc(s.number)}</div>${buttons}</div>`}
+function sim(s,buttons='',cls=''){return `<div class="sim r${s.rarity} ${cls}"><div class="head"><span class="op">◉ ${esc(s.operator)}</span><span class="tag">${S.cfg.rarity[s.rarity][0]}</span></div>${s.kind=='sim'?'<i class="chip"></i>':''}<div class="n">${esc(s.number)}</div>${buttons}</div>`}
 const btn=(t,f,c='')=>`<button class="${c}" onclick="${f}">${t}</button>`;
 const RN=i=>S.cfg.rarity[i][0];
 const chips=(list,cur,fn)=>`<div class="row" style="margin-bottom:10px">${list.map(([k,t])=>btn(t,`${fn}('${k}')`,k==cur?'':'ghost tab')).join('')}</div>`;
@@ -1001,41 +1073,55 @@ function craftCard(){
 const lvl=()=>Math.floor(Math.sqrt(S.me.rolls/5))+1;
 const title=()=>['Новичок','Ловец','Охотник','Барыга','Коллекционер','Магнат','Легенда двора'][Math.min(6,(lvl()-1)/2|0)];
 const views={
- drop(){const f=left('free_in'),d=left('daily_in'),K=S.cfg.kinds[kind],free=kind=='sim'&&!f;return `${S.me.luck?`<div class="card">🎁 Гарант от админа: <b>${S.cfg.rarity[S.me.luck][0]}</b> на следующем прокруте${''}</div>`:''}<div class="row" style="margin-bottom:10px">${Object.entries(S.cfg.kinds).map(([k,v])=>btn(v[0],`pick('${k}')`,k==kind?'':'ghost tab')).join('')}</div>`+(last?sim(last,'','pop'):`<div class="sim r0" id="ph"><span class="op">◉ ${K[0]}</span><div class="n">${{sim:'+7 ••• •••-••-••',num:'+888 ••• • •••',user:'@••••'}[kind]}</div></div>`)+
-  `<button class="big" id="roll" onclick="roll()">${free?'🎁 Выбить бесплатно':'🎲 Выбить за '+K[1]+' ₽'}</button>
-  <div class="row">${btn(d?'Бонус через '+hms(d):'🎁 Ежедневный бонус',"act('daily')",'ghost')}</div>
-  ${S.channel?`<div class="card" style="margin-top:10px">📢 +${S.sub_bonus} ₽ за подписку на ${esc(S.channel)}<div class="row" style="margin-top:8px">${btn('Открыть канал',"openChannel()",'ghost')}${btn('Проверить',"act('sub')")}</div></div>`:''}
-  <div class="card" style="margin-top:12px">${f?'<small>Бесплатная симка через <b id="t">'+hms(f)+'</b></small>':''}
-  ${S.cfg.rarity.map((r,i)=>`<div class="row"><span>${r[0]}</span><span style="text-align:right">${!i?+Math.max(0,r[1]-S.cfg.rarity[5][1]).toFixed(3):r[1]}% · ${r[2]*K[2]} ₽</span></div>`).join('')}</div>`},
- mine(){const list=byKind(S.sims);return craftCard()+chips(KF,flt,'setF')+(list.length?list.map(s=>sim(s,s.auc?`<div class="row">${btn('🔨 На аукционе',"tab='market';setM('auc')",'ghost')}</div>`:`<div class="row">${s.price?btn('Снять ('+s.price+' ₽)',`act('unlist',{id:${s.id}})`,'ghost'):btn('На маркет',`lot(${s.id})`,'ghost')+btn('Продать '+S.cfg.rarity[s.rarity][2]*S.cfg.kinds[s.kind][2],`sell(${s.id})`,'ghost')}</div><div class="row" style="margin-top:8px">${btn('🔨',`aucF(${s.id})`,'ghost')}${btn('🔁',`tradeF(${s.id})`,'ghost')}${btn('🎁',`giftF(${s.id})`,'ghost')}${btn('📤',`share(${s.id})`,'ghost')}</div>`)).join('')+'<small>🔨 аукцион · 🔁 обмен · 🎁 подарить · 📤 похвастаться</small>':'<div class="card">Пока пусто 🎲</div>')},
+ drop(){const f=left('free_in'),d=left('daily_in'),K=S.cfg.kinds[kind],free=kind=='sim'&&!f,R=S.cfg.rarity;
+  return (S.me.luck?`<div class="card">🎯 Гарант: <b>${RN(Math.max(S.me.luck,0))}</b> · ${S.me.luck_kind?S.cfg.kinds[S.me.luck_kind][0]:'любой прокрут'}</div>`:'')+
+  `<div class="seg">${Object.entries(S.cfg.kinds).map(([k,v])=>btn(v[0],`pick('${k}')`,k==kind?'on':'')).join('')}</div>`+
+  (last?sim(last,'','hero pop'):`<div class="sim r0 hero" id="ph"><div class="head"><span class="op">◉ ${K[0]}</span><span class="tag">???</span></div>${kind=='sim'?'<i class="chip"></i>':''}<div class="n">${{sim:'+7 ••• •••-••-••',num:'+888 ••• • •••',user:'@••••'}[kind]}</div></div>`)+
+  `<button class="big" id="roll" onclick="roll()">${free?'🎁 КРУТИТЬ БЕСПЛАТНО':'🎲 КРУТИТЬ · '+K[1]+' ₽'}</button>`+
+  (last&&S.sims.some(s=>s.id==last.id)?`<div class="row" style="margin-bottom:11px">${btn('📤 Похвастаться',`share(${last.id})`,'tab')}${btn('⚙️ Действия',`actions(${last.id})`,'tab')}</div>`:'')+
+  `<div class="row" style="margin-bottom:11px">${btn(d?'⏳ Бонус через '+hms(d):'🎁 Ежедневный бонус',"act('daily')",'tab')}</div>`+
+  (S.channel?`<div class="card">📢 +${S.sub_bonus} ₽ за подписку на ${esc(S.channel)}<div class="row" style="margin-top:8px">${btn('Открыть канал',"openChannel()",'ghost')}${btn('Проверить',"act('sub')")}</div></div>`:'')+
+  `<div class="card">${f?'<small>Бесплатная симка через <b id="t">'+hms(f)+'</b></small>':'<small>Шансы и цена продажи</small>'}<div class="odds" style="margin-top:9px">${R.map((r,i)=>`<div class="odd r${i}">${r[0]}<b>${i?r[1]:+Math.max(0,r[1]-R[5][1]).toFixed(3)}%</b>${r[2]*K[2]} ₽</div>`).join('')}</div></div>`},
+ mine(){const list=byKind(S.sims);return craftCard()+chips(KF,flt,'setF')+(list.map(s=>sim(s,`<div class="row">${btn(s.auc?'🔨 На аукционе':s.price?'🏪 На маркете · '+s.price+' ₽':'⚙️ Действия',`actions(${s.id})`,'ghost')}${btn('📤 Похвастаться',`share(${s.id})`,'ghost')}</div>`)).join('')||'<div class="card">Пока пусто 🎲</div>')},
+ trade(){const inc=S.trades.filter(t=>t.dst==S.me.id),out=S.trades.filter(t=>t.src==S.me.id);
+  const offer=t=>{const me=t.dst==S.me.id,a=me?[t.want,t.wr]:[t.give,t.gr],b=me?[t.give,t.gr]:[t.want,t.wr];
+   const c=(x,cap)=>`<div class="odd r${x[1]}" style="flex:1;overflow-wrap:anywhere">${cap}<b class="mono">${esc(x[0])}</b>${RN(x[1])}</div>`;
+   return `<div class="card"><div class="head"><b>${esc(t.name)}</b><small>${me?'предлагает тебе':'ждём ответ'}</small></div><div style="display:flex;gap:7px;align-items:center;margin:10px 0">${c(a,'Отдаёшь')}⇄${c(b,'Получаешь')}</div><div class="row">${me?btn('✅ Принять',`ask('Меняемся?',()=>act('trade_ok',{id:${t.id}}))`):''}${btn(me?'✖ Отклонить':'✖ Отменить',`act('trade_no',{id:${t.id}})`,'ghost')}</div></div>`};
+  if(tr.step==0)return (inc.length?'<h3>📥 Входящие</h3>'+inc.map(offer).join(''):'')+`<h3>🔁 Новый обмен</h3>${tr.give&&item(tr.give)?`<div class="card">Отдаёшь: <span class="mono">${esc(item(tr.give).number)}</span></div>`:''}<div class="card"><small>1. Выбери, с кем меняться</small><input id="tq" placeholder="Имя или ID игрока"><div class="row">${btn('🔎 Найти','findP()')}</div></div>`+
+   (people.map((u,i)=>`<div class="card list" onclick="pickP(${i})"><i class="ava">${esc([...u.name][0]||'?')}</i><span><b>${esc(u.name)}</b><br><small>${u.n} предм. · лучший: ${RN(u.best)}</small></span>›</div>`).join('')||'<div class="card">Пока некого найти. Позови друга: команда /ref в боте</div>')+(out.length?'<h3>📤 Отправленные</h3>'+out.map(offer).join(''):'');
+  if(tr.step==1)return `<div class="row">${btn('‹ Назад','trBack()','tab')}</div><h3>2. Что хочешь у ${esc(tr.user.name)}?</h3>`+theirs.map((s,i)=>row(s,`pickW(${i})`)).join('');
+  const free=S.sims.filter(s=>!s.auc),ready=free.some(s=>s.id==tr.give);
+  return `<div class="row">${btn('‹ Назад','trBack()','tab')}${btn('Отмена','trReset()','tab')}</div><h3>3. Что отдаёшь за <span class="mono">${esc(tr.want.number)}</span>?</h3>`+
+   (ready?`<button class="big" onclick="sendTrade()">Отправить предложение</button>`:'')+(free.map(s=>row(s,`pickG(${s.id})`,s.id==tr.give?'pick':'')).join('')||'<div class="card">Тебе пока нечего отдать, выбей что-нибудь</div>')},
  market(){const head=chips([['lots','🏪 Лоты'],['auc','🔨 Аукцион']],mview,'setM')+chips(KF,flt,'setF');
   if(mview=='auc'){const list=byKind(aucs);return head+`<small>Ставка замораживается, если перебьют, вернётся. Комиссия ${S.cfg.fee}%</small><h3></h3>`+(list.map(s=>{const l=Math.max(0,s.left-Math.floor((Date.now()-aucAt)/1000)),low=s.bidder?s.bid+Math.max(1,Math.floor(s.bid/20)):s.bid;return sim(s,`<div class="row"><span class="tag">${esc(s.seller_name)} · ⏳ ${hms(l)}<br><b>${s.bidder?'Ставка':'Старт'}: ${s.bid} ₽</b>${s.bidder==S.me.id?' · лидируешь':''}</span></div>${s.seller!=S.me.id&&s.bidder!=S.me.id?`<div class="row"><input id="bid${s.aid}" inputmode="numeric" value="${low}" style="background:#0009">${btn('Ставка',`bid(${s.aid})`,'ghost')}</div>`:''}`)}).join('')||'<div class="card">Аукционов пока нет. Запусти свой в «Мои» кнопкой 🔨</div>')}
   let list=byKind(lots);if(cheap)list=[...list].sort((a,b)=>a.price-b.price);return head+`<div class="row">${btn(cheap?'Сначала дешёвые':'Сначала редкие','cheap=!cheap;render()','ghost tab')}</div><small>Комиссия с продавца ${S.cfg.fee}%</small><h3></h3>`+(list.length?list.map(s=>sim(s,`<div class="row"><span class="tag">${esc(s.seller)}</span>${s.owner==S.me.id?btn('Снять',`act('unlist',{id:${s.id}})`,'ghost'):btn('Купить '+s.price+' ₽',`buy(${s.id},${s.price})`,'ghost')}</div>`)).join(''):'<div class="card">Лотов пока нет</div>')},
  me(){const next=5*lvl()**2,prev=5*(lvl()-1)**2;
   let h=`<div class="card"><b>${title()} · уровень ${lvl()}</b><br><small>${S.me.rolls} прокрутов · ${S.sims.length} предметов · лучший дроп: ${RN(S.me.best)}</small>
-   <div class="bar"><u style="width:${(S.me.rolls-prev)/(next-prev)*100}%"></u></div><small>До уровня ${lvl()+1}: ${next-S.me.rolls}</small></div>`+chips([['ach','🏅 Награды'],['q','📅 Задания'],['tr','🔁 Обмены'+(S.trades.some(t=>t.dst==S.me.id)?' 🔴':'')]],sub,'setSub')+chips([['season','🏁 Сезон'],['fame','🔥 Зал славы'],['top','🏆 Топ']],sub,'setSub');
+   <div class="bar"><u style="width:${(S.me.rolls-prev)/(next-prev)*100}%"></u></div><small>До уровня ${lvl()+1}: ${next-S.me.rolls}</small></div>`+chips([['ach','🏅 Награды'],['q','📅 Задания']],sub,'setSub')+chips([['season','🏁 Сезон'],['fame','🔥 Зал славы'],['top','🏆 Топ']],sub,'setSub');
   if(sub=='q')h+=`<div class="card">🔥 Серия входов: <b>${S.me.streak} дн.</b><br><small>Забирай ежедневный бонус каждый день, он растёт до 7-го дня</small></div>`+S.quests.map(q=>`<div class="card"><div class="row"><b>${q.title}</b><span style="text-align:right">+${q.reward} ₽</span></div><div class="bar"><u style="width:${q.have/q.goal*100}%"></u></div>${q.done?'<small>✅ получено</small>':q.have>=q.goal?btn('Забрать',`act('quest',{key:'${q.key}'})`):`<small>${q.have} из ${q.goal}</small>`}</div>`).join('')+'<small>Задания обновляются раз в сутки</small>';
-  if(sub=='tr')h+=S.trades.map(t=>{const me=t.dst==S.me.id;return `<div class="card"><b>${esc(t.name)}</b><br>${me?'Отдаёт':'Ты отдаёшь'}: ${esc(t.give)}<br>${me?'Хочет твой':'Ты получишь'}: ${esc(t.want)}<div class="row" style="margin-top:8px">${me?btn('Принять',`ask('Меняемся?',()=>act('trade_ok',{id:${t.id}}))`):''}${btn(me?'Отклонить':'Отменить',`act('trade_no',{id:${t.id}})`,'ghost')}</div></div>`}).join('')||'<div class="card">Предложений нет. Нажми 🔁 на предмете в «Мои»</div>';
   if(sub=='season'&&season)h+=`<div class="card">🏁 До конца: <b>${Math.floor(season.left/86400)} дн. ${Math.floor(season.left%86400/3600)} ч.</b><br><small>Призы: ${season.prizes.join(' / ')} ₽. Очки даются за выбитые и скрафченные предметы: чем реже, тем больше</small></div>`+season.top.map((u,i)=>`<div class="card row"><b>${['🥇','🥈','🥉'][i]||i+1+'.'} ${esc(u.name)}</b><span style="text-align:right">${u.points} очков</span></div>`).join('');
   if(sub=='ach')h+=S.ach.map(a=>`<div class="card"><div class="row"><b>${a.title}</b><span style="text-align:right">+${a.reward} ₽</span></div><div class="bar"><u style="width:${a.have/a.goal*100}%"></u></div>${a.done?'<small>✅ получено</small>':a.have>=a.goal?btn('Забрать',`act('claim',{key:'${a.key}'})`):`<small>${a.have} из ${a.goal}</small>`}</div>`).join('');
-  if(sub=='fame')h+=feed.map(f=>`<div class="sim r${f.rarity}"><div class="row"><span class="op">${esc(f.name)}</span><span class="tag" style="text-align:right;padding-right:26px">${RN(f.rarity)} · ${when(f.at)}</span></div><div class="n">${esc(f.number)}</div></div>`).join('')||'<div class="card">Пока никто не выбил редкое. Будь первым!</div>';
+  if(sub=='fame')h+=feed.map(f=>`<div class="sim r${f.rarity}"><div class="head"><span class="op">${esc(f.name)}</span><span class="tag">${RN(f.rarity)} · ${when(f.at)}</span></div><div class="n">${esc(f.number)}</div></div>`).join('')||'<div class="card">Пока никто не выбил редкое. Будь первым!</div>';
   if(sub=='top')h+=top_.map((u,i)=>`<div class="card row"><b>${['🥇','🥈','🥉'][i]||i+1+'.'} ${esc(u.name)}</b><span style="text-align:right">${u.coins} ₽ · ${u.sims} шт.</span></div>`).join('');
   return h},
  shop(){return '<h3>⭐ Донат</h3><small>₽ в игре ненастоящие, вывести их нельзя</small><h3></h3>'+Object.entries(S.cfg.packs).map(([k,[st,c]])=>`<div class="card row"><b>${c} ₽</b>${btn(st+' ⭐',`donate('${k}')`)}</div>`).join('')+
   `<h3>Промокод</h3><div class="card"><input id="code" placeholder="Введи код">${btn('Активировать',"act('promo',{code:$('code').value})")}</div>
   <div class="card">👥 Друг по ссылке = +${S.cfg.ref} ₽<br><small>Ссылку даст команда /ref в боте</small></div>`},
  admin(){if(!adm)return '';const s=adm.stats,c=adm.cfg;
-  let h=chips([['home','📊 Обзор'],['players','👤 Игроки'],['econ','⚙️ Настройки'],['mail','📣 Промо'],['pays','⭐ Донаты']],at,'setA');
+  let h=chips([['home','📊 Обзор'],['luck','🎯 Гарант'],['players','👤 Игроки']],at,'setA')+chips([['econ','⚙️ Настройки'],['mail','📣 Рассылка'],['pays','⭐ Донаты']],at,'setA');
   const stat=(v,t)=>`<div class="card" style="min-width:45%;margin:0;text-align:center"><b style="font-size:22px">${v}</b><br><small>${t}</small></div>`;
   if(at=='home'){const max=Math.max(1,...adm.by_rarity.map(x=>x.c));h+=(c.maintenance?'<div class="card">🛠 <b>Техработы включены</b>, игроки не могут играть</div>':'')+
-   `<div class="card"><b>🎉 Бонус всем игрокам</b><input id="bonus" inputmode="numeric" placeholder="Сколько ₽ каждому">${btn('Выдать всем','bonusAll()')}</div><div class="row">${stat(s.users,'игроков, +'+s.new+' сегодня')}${stat(s.active,'активны сегодня')}${stat(adm.rolls_today,'прокрутов сегодня')}${stat(s.stars+' ⭐','донаты, +'+s.stars_today+' сегодня')}${stat(s.sims,'предметов, '+s.lots+' на маркете')}${stat(s.coins,'₽ у игроков')}</div>
+   `<div class="row">${stat(s.users,'игроков, +'+s.new+' сегодня')}${stat(s.active,'активны сегодня')}${stat(adm.rolls_today,'прокрутов сегодня')}${stat(s.stars+' ⭐','донаты, +'+s.stars_today+' сегодня')}${stat(s.sims,'предметов, '+s.lots+' на маркете')}${stat(s.coins,'₽ у игроков')}</div>
    <div class="card" style="margin-top:10px"><b>Предметы по редкости</b>${adm.by_rarity.map(x=>`<div class="row"><span>${RN(x.rarity)}</span><span style="text-align:right">${x.c}</span></div><div class="bar"><u style="width:${x.c/max*100}%"></u></div>`).join('')}</div>
    <div class="row">${btn('💾 Бэкап базы в чат',"admin('adm_backup')")}${btn('🔄 Обновить',"go('admin')",'ghost tab')}</div>
    <h3>Журнал действий</h3><div class="card">${adm.log.map(l=>`<div><small>${when(l.at)}</small> ${esc(l.text)}</div>`).join('')||'<small>пусто</small>'}</div>`}
+  if(at=='luck'){h+=`<div class="card"><b>🎯 Гарант на следующий прокрут</b><input id="luid" inputmode="numeric" placeholder="ID игрока (пусто = себе)"><select id="lk"><option value="">Любой тип</option>${Object.entries(S.cfg.kinds).map(([k,v])=>`<option value="${k}">${v[0]}</option>`).join('')}</select>
+   <div class="odds" style="margin:8px 0">${S.cfg.rarity.map((r,i)=>`<button class="odd r${i}" onclick="luck(${i})">${r[0]}</button>`).join('')}</div><div class="row">${btn('Снять гарант','luck(-1)','ghost')}</div></div>`}
   if(at=='players'){h+=`<div class="card">${inp('fq','ID или имя (пусто = все)')}<div class="row">${btn('🔎 Найти','find()')}</div></div>`;
    if(pl){h+=`<div class="card"><b>${pl.banned?'⛔ ':''}${esc(pl.name)}</b><br><small>ID ${pl.id} · был ${when(pl.seen||pl.created)}</small><br>${pl.coins} ₽ · ${pl.total} предметов · ${pl.rolls} прокрутов · ${pl.stars} ⭐ · позвал ${pl.refs}
      ${inp('am','Сумма ₽ (можно с минусом)')}<div class="row">${btn('Изменить баланс',"onPl('adm_coins',{amount:$('am').value})")}${btn(pl.banned?'Разбанить':'Забанить',"ask('Точно?',()=>onPl('adm_ban'))",'ghost')}</div></div>
-    <div class="card"><b>🎯 Гарант на следующий прокрут</b>${pl.luck?`<br><small>Сейчас: ${RN(pl.luck)}</small>`:''}<div class="row">${[1,2,3,4,5].map(l=>btn(RN(l),`onPl('adm_luck',{level:${l}})`)).join('')}${btn('Снять',"onPl('adm_luck',{level:0})",'ghost')}</div></div>
+    <div class="card"><b>🎯 Гарант на следующий прокрут</b>${pl.luck?`<br><small>Сейчас: ${RN(Math.max(pl.luck,0))}</small>`:''}<div class="row">${btn('Выбрать','toLuck()')}</div></div>
     <div class="card"><b>🎁 Подарить</b><select id="gk">${Object.entries(S.cfg.kinds).map(([k,v])=>`<option value="${k}">${v[0]}</option>`).join('')}</select><select id="gl">${[1,2,3,4,5].map(l=>`<option value="${l}">${RN(l)}</option>`).join('')}</select>${btn('Подарить',"onPl('adm_gift',{kind:$('gk').value,level:$('gl').value})")}</div>
     <div class="card"><b>✉️ Личное сообщение</b><textarea id="pm" rows="2"></textarea>${btn('Отправить',"onPl('adm_msg',{text:$('pm').value})")}</div>
     <div class="card"><b>Предметы</b>${pl.items.map(x=>`<div class="row" style="margin-top:6px;align-items:center"><span style="flex:3">${esc(x.number)}<br><small>${RN(x.rarity)}</small></span>${btn('🗑',`ask('Удалить предмет?',()=>onPl('adm_delitem',{id:${x.id}}))`,'ghost')}</div>`).join('')||'<br><small>нет</small>'}</div>`}
@@ -1043,21 +1129,22 @@ const views={
   if(at=='econ'){h+=`<div class="card"><b>💰 Экономика</b>${Object.entries(adm.tunable).map(([k,v])=>`<small>${v[0]}</small><input class="cf" data-k="${k}" inputmode="numeric" value="${c[k]}">`).join('')}<div class="row">${btn('Сохранить','saveCfg()')}</div></div>
    <div class="card"><b>Средний возврат с прокрута при продаже боту</b>${Object.entries(adm.avg).map(([k,v])=>`<div class="row"><span>${S.cfg.kinds[k][0]}</span><span style="text-align:right">${v} ₽ из ${S.cfg.kinds[k][1]} ${v>=S.cfg.kinds[k][1]?'⚠️':''}</span></div>`).join('')}<small>⚠️ значит, что ₽ можно крутить бесконечно</small></div>
    <div class="card"><b>🎲 Шансы для всех, %</b>${[1,2,3,4,5].map(i=>`<div class="row"><span>${RN(i)}</span><input class="ch" inputmode="decimal" value="${S.cfg.rarity[i][1]}"></div>`).join('')}<small>Обычной достаётся остаток. Игроки видят эти числа.</small><div class="row">${btn('Сохранить',"admin('adm_chances',{ch:[...document.querySelectorAll('.ch')].map(e=>e.value)})")}</div></div>`}
-  if(at=='mail'){h+=`<div class="card"><b>🎟 Новый промокод</b>${inp('pc','Код')}${inp('pv','Сумма ₽')}${inp('pu','Сколько активаций')}<div class="row">${btn('Создать',"admin('adm_promo',{code:$('pc').value,coins:$('pv').value,uses:$('pu').value})")}</div>${adm.promos.map((p,i)=>`<div class="row" style="margin-top:6px;align-items:center"><span style="flex:3">${esc(p.code)}: ${p.coins} ₽, осталось ${p.uses}</span>${btn('🗑',`admin('adm_delpromo',{code:adm.promos[${i}].code})`,'ghost')}</div>`).join('')}</div>
-   <div class="card"><b>📣 Рассылка</b><textarea id="bc" rows="4"></textarea><div class="row">${btn('Тест себе',"api('adm_broadcast',{text:$('bc').value,test:1})",'ghost')}${btn('Отправить всем',"sendAll()")}</div></div>`}
+  if(at=='mail'){h+=`<div class="card"><b>💸 Деньги всем игрокам</b><input id="bonus" inputmode="numeric" placeholder="Сколько ₽ каждому"><textarea id="btext" rows="2" placeholder="Текст сообщения (можно пусто)"></textarea><div class="row">${btn('Разослать деньги','bonusAll()')}</div></div><div class="card"><b>🎟 Новый промокод</b>${inp('pc','Код')}${inp('pv','Сумма ₽')}${inp('pu','Сколько активаций')}<div class="row">${btn('Создать',"admin('adm_promo',{code:$('pc').value,coins:$('pv').value,uses:$('pu').value})")}</div>${adm.promos.map((p,i)=>`<div class="row" style="margin-top:6px;align-items:center"><span style="flex:3">${esc(p.code)}: ${p.coins} ₽, осталось ${p.uses}</span>${btn('🗑',`admin('adm_delpromo',{code:adm.promos[${i}].code})`,'ghost')}</div>`).join('')}</div>
+   <div class="card"><b>📣 Сообщение всем</b><textarea id="bc" rows="4"></textarea><div class="row">${btn('Тест себе',"api('adm_broadcast',{text:$('bc').value,test:1})",'ghost')}${btn('Отправить всем',"sendAll()")}</div></div>`}
   if(at=='pays')h+=adm.pays.map(p=>`<div class="card row"><span style="flex:3">${esc(p.name)} <small>${p.uid}</small><br>${p.stars} ⭐ → ${p.coins} ₽ <small>${when(p.created)}</small></span>${p.refunded?'<small>возвращён</small>':btn('Возврат',`ask('Вернуть звёзды?',()=>admin('adm_refund',{rid:${p.rid}}))`,'ghost')}</div>`).join('')||'<div class="card">Донатов пока нет</div>';
   return h}
 };
 function render(){
  $('snd').textContent=quiet?'🔇':'🔊';
- $('coins').textContent=S.me.coins+' ₽';
- const n=[['drop','🎲','Дроп'],['mine','📶','Мои'],['market','🏪','Маркет'],['me','👤','Профиль'],['shop','⭐','Донат']];
+ $('coins').innerHTML=S.me.coins+' ₽ <i>+</i>';
+ const n=[['drop','🎲','Дроп'],['mine','📶','Мои'],['market','🏪','Маркет'],['trade','🔁','Обмен'],['me','👤','Профиль']];
  if(S.admin)n.push(['admin','⚙️','Админ']);
- $('nav').innerHTML=n.map(([k,i,t])=>`<button class="${tab==k?'on':''}" onclick="go('${k}')"><span>${i}</span>${t}</button>`).join('');
+ $('nav').innerHTML=n.map(([k,i,t])=>`<button class="${tab==k?'on':''}" onclick="go('${k}')"><span>${i}${k=='trade'&&S.trades.some(x=>x.dst==S.me.id)?'<i class="badge"></i>':''}</span>${t}</button>`).join('');
  $('main').innerHTML=views[tab]();
 }
 async function go(t){tab=t;
- if(t=='mine'||t=='me')await api('state');
+ if(t=='mine'||t=='me'||t=='trade'||t=='drop')await api('state');
+ if(t=='trade'&&tr.step==0){const j=await api('trade_users',{q:''});if(j)people=j.people}
  if(t=='market'){const j=await api(mview=='auc'?'auc_list':'market');if(j){if(mview=='auc'){aucs=j.lots;aucAt=Date.now()}else lots=j.lots}}
  if(t=='me'&&sub=='season'){const j=await api('season');if(j)season=j.season}
  if(t=='me'&&sub=='top'){const j=await api('top');if(j)top_=j.top}
@@ -1073,16 +1160,18 @@ async function find(){const j=await api('adm_find',{q:$('fq').value});if(j){foun
 async function openPl(id){const j=await api('adm_player',{uid:id});if(j){pl=j.player;render();scrollTo(0,0)}}
 async function onPl(a,p={}){const id=pl.id,j=await api(a,{uid:id,...p});if(j)await openPl(id)}
 function saveCfg(){const cfg={};document.querySelectorAll('.cf').forEach(e=>cfg[e.dataset.k]=e.value);admin('adm_settings',{cfg})}
-function bonusAll(){const amount=$('bonus').value;ask('Выдать '+amount+' ₽ каждому?',()=>admin('adm_bonus',{amount}))}
+function bonusAll(){const amount=$('bonus').value,text=$('btext').value;ask('Выдать '+amount+' ₽ каждому?',()=>admin('adm_bonus',{amount,text}))}
+function luck(rarity){admin('adm_luck',{uid:$('luid').value,kind:$('lk').value,rarity})}
+async function toLuck(){const id=pl.id;at='luck';await go('admin');$('luid').value=id}
 function sendAll(){const text=$('bc').value;ask('Отправить всем игрокам?',()=>admin('adm_broadcast',{text}))}
 async function craft(k,r){wake();const j=await api('craft',{kind:k,rarity:r});if(!j)return;kind=k;last=j.sim;tab='drop';reveal(j)}
 async function roll(){
  wake();
  const free=kind=='sim'&&!left('free_in'),b=$('roll');b.disabled=true;
  const j=await api('roll',{free,kind});if(!j){b.disabled=false;return}
- const el=document.querySelector('.sim'),n=el.querySelector('.n'),x=j.sim,text=x.number;
+ const el=document.querySelector('#main .sim'),n=el.querySelector('.n'),x=j.sim,text=x.number;
  busy=true;$('nav').style.pointerEvents=$('main').style.pointerEvents='none';
- el.className='sim r0 spin';el.querySelector('.op').textContent='◉ Крутим…';
+ el.className='sim r0 hero spin';el.querySelector('.op').textContent='◉ Крутим…';
  const tag=el.querySelector('.tag');if(tag)tag.textContent='???';
  const set=kind=='user'?'abcdefghijklmnopqrstuvwxyz0123456789':'0123456789';
  const rnd=()=>set[Math.random()*set.length|0];
@@ -1120,7 +1209,6 @@ function openChannel(){const u='https://t.me/'+S.channel.replace('@','');tg&&tg.
 function pick(k){if(busy)return;kind=k;last=null;render()}
 function sell(id){ask('Продать боту?',()=>act('sell',{id}))}
 function buy(id,price){ask('Купить за '+price+' игровых ₽?',()=>act('buy',{id,price}))}
-function lot(id){$('main').innerHTML=sim(S.sims.find(s=>s.id==id))+`<div class="card"><input id="pr" inputmode="numeric" placeholder="Цена в игровых ₽"><div class="row">${btn('Выставить',`act('list',{id:${id},price:$('pr').value})`)}${btn('Отмена',"render()",'ghost')}</div></div>`}
 async function donate(pack){const j=await api('donate',{pack});if(j)tg.openInvoice(j.link,s=>{if(s=='paid'){toast('Спасибо! ❤️');setTimeout(()=>act('state'),1500)}})}
 setInterval(()=>{const t=$('t');if(t&&S){const f=left('free_in');f?t.textContent=hms(f):render()}},1000);
 if(tg){tg.ready();tg.expand()}
