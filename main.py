@@ -24,8 +24,6 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 PORT = int(os.getenv("PORT", "8080"))
 DB_PATH = os.getenv("DB_PATH") or os.path.join(os.getenv("DATA_DIR") or ".", "simka.db")
-if DB_PATH != "simka.db" and not os.path.exists(DB_PATH) and os.path.exists("simka.db"):
-    shutil.copy("simka.db", DB_PATH)      # переносим старую базу на постоянный диск
 
 START_COINS = 500
 ROLL_COST = 100
@@ -66,7 +64,28 @@ BOTNAME = ""
 
 # ───────────────────────── БАЗА ─────────────────────────
 lock = threading.RLock()
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
+DB_WARNING = ""
+
+
+def open_db():
+    """Создаёт папку для базы. Если туда нельзя писать, берёт файл рядом с ботом и предупреждает."""
+    global DB_PATH, DB_WARNING
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+        if not os.path.exists(DB_PATH) and os.path.exists("simka.db"):
+            shutil.copy("simka.db", DB_PATH)          # переносим старую базу на постоянный диск
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.execute("PRAGMA user_version=1")          # проверяем, что запись работает
+        return conn
+    except (OSError, sqlite3.Error) as e:
+        DB_WARNING = (f"⚠️ Не могу открыть базу {DB_PATH!r}: {e}. Временно использую simka.db рядом с ботом, "
+                      "после перезапуска данные могут пропасть. Проверь DB_PATH.")
+        print(DB_WARNING, flush=True)
+        DB_PATH = "simka.db"
+        return sqlite3.connect(DB_PATH, check_same_thread=False)
+
+
+db = open_db()
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, coins INTEGER,
@@ -1323,11 +1342,14 @@ def main():
     global BOTNAME
     BOTNAME = me["result"]["username"]
     later(worker)
+    print(f"База: {os.path.abspath(DB_PATH)}", flush=True)
+    for admin in ADMIN_IDS if DB_WARNING else ():
+        tg("sendMessage", chat_id=admin, text=DB_WARNING)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     tg("deleteWebhook")
     tg("setChatMenuButton", menu_button={"type": "web_app", "text": "Играть", "web_app": {"url": WEBAPP_URL}})
-    print(f"Бот @{me['result']['username']} запущен, порт {PORT}")
+    print(f"Бот @{me['result']['username']} запущен, порт {PORT}", flush=True)
     offset = 0
     while True:
         r = tg("getUpdates", offset=offset, timeout=30,
